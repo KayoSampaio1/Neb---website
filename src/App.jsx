@@ -3,6 +3,7 @@ import './App.css'
 
 const SCHOOL_WHATSAPP = import.meta.env.VITE_SCHOOL_WHATSAPP || ''
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3333'
+let csrfToken = ''
 
 const navItems = [
   ['Início', 'inicio'],
@@ -46,6 +47,15 @@ function Icon({ name, size = 22 }) {
 
 function PageIntro({ eyebrow, title, description }) {
   return <section className="page-intro"><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p>{description}</p></section>
+}
+
+async function getCsrfToken() {
+  if (csrfToken) return csrfToken
+  const response = await fetch(`${API_URL}/api/auth/csrf`, { credentials: 'include' })
+  const data = await response.json()
+  if (!response.ok || !data.token) throw new Error('Não foi possível iniciar uma sessão segura.')
+  csrfToken = data.token
+  return csrfToken
 }
 
 function Home() {
@@ -103,10 +113,9 @@ function AuthPage() {
   const submit = async (event) => {
     event.preventDefault(); setStatus('')
     try {
-      const response = await fetch(`${API_URL}/api/auth/${firstAccess ? 'first-access' : 'login'}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(firstAccess ? { accessCode: form.accessCode, password: form.password } : { email: form.email, password: form.password }) })
+      const response = await fetch(`${API_URL}/api/auth/${firstAccess ? 'first-access' : 'login'}`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': await getCsrfToken() }, body: JSON.stringify(firstAccess ? { accessCode: form.accessCode, password: form.password } : { email: form.email, password: form.password }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || 'Não foi possível continuar.')
-      localStorage.setItem('neb_token', data.token)
       window.location.hash = data.user.role === 'secretaria' || data.user.role === 'admin' ? 'secretaria' : data.user.role === 'professor' ? 'professor' : data.user.role === 'aluno' ? 'aluno' : 'inicio'
     } catch (error) { setStatus(error.message) }
   }
@@ -115,15 +124,27 @@ function AuthPage() {
 
 function Secretaria() {
   const [form, setForm] = useState({ name: '', email: '', role: 'aluno' }); const [users, setUsers] = useState([]); const [status, setStatus] = useState('')
-  const token = localStorage.getItem('neb_token')
-  const load = async () => { const response = await fetch(`${API_URL}/api/secretaria/users`, { headers: { Authorization: `Bearer ${token}` } }); const data = await response.json(); if (!response.ok) throw new Error(data.error); setUsers(data.users) }
-  useEffect(() => { if (!token) return undefined; let active = true; fetch(`${API_URL}/api/secretaria/users`, { headers: { Authorization: `Bearer ${token}` } }).then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.error); if (active) setUsers(data.users) }).catch((error) => { if (active) setStatus(error.message) }); return () => { active = false } }, [token])
-  const submit = async (event) => { event.preventDefault(); setStatus(''); const response = await fetch(`${API_URL}/api/secretaria/users`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(form) }); const data = await response.json(); if (!response.ok) return setStatus(data.error); setStatus(`Cadastro criado. Código de primeiro acesso: ${data.user.first_access_code}`); setForm({ name: '', email: '', role: 'aluno' }); load() }
-  return <><PageIntro eyebrow="Área da secretaria" title="Cadastros" description="Cadastre alunos e professores e entregue o código para o primeiro acesso." /><section className="section secretary-page"><form className="enrollment-form" onSubmit={submit}><div className="form-grid"><label>Nome completo<input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label>E-mail<input required type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label><label>Perfil<select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value })}><option value="aluno">Aluno</option><option value="professor">Professor</option></select></label></div><button className="button button-dark" type="submit">Cadastrar usuário <Icon name="arrow" size={18} /></button>{status && <p className="form-status" role="status">{status}</p>}</form><div className="user-list"><div className="section-heading"><div><p className="eyebrow">Registros</p><h2>Usuários cadastrados</h2></div></div>{users.map((user) => <div className="user-row" key={user.id}><span><strong>{user.name}</strong><small>{user.email}</small></span><span>{user.role}</span><span>{user.first_access ? 'Primeiro acesso pendente' : 'Ativo'}</span></div>)}</div></section></>
+  const load = async () => { const data = await apiFetch('/api/secretaria/users'); setUsers(data.users) }
+  useEffect(() => { let active = true; apiFetch('/api/secretaria/users').then((data) => { if (active) setUsers(data.users) }).catch((error) => { if (active) setStatus(error.message) }); return () => { active = false } }, [])
+  const submit = async (event) => { event.preventDefault(); setStatus(''); try { const data = await apiFetch('/api/secretaria/users', { method: 'POST', body: JSON.stringify(form) }); setStatus(`Cadastro criado. Código de primeiro acesso: ${data.user.first_access_code}`); setForm({ name: '', email: '', role: 'aluno' }); load() } catch (error) { setStatus(error.message) } }
+  return <><PageIntro eyebrow="Área da secretaria" title="Cadastros" description="Cadastre alunos e professores e entregue o código para o primeiro acesso." /><section className="section secretary-page"><form className="enrollment-form" onSubmit={submit}><div className="form-grid"><label>Nome completo<input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label><label>E-mail<input required type="email" value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label><label>Perfil<select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value })}><option value="aluno">Aluno</option><option value="professor">Professor</option></select></label></div><button className="button button-dark" type="submit">Cadastrar usuário <Icon name="arrow" size={18} /></button>{status && <p className="form-status" role="status">{status}</p>}</form><div className="user-list"><div className="section-heading"><div><p className="eyebrow">Registros</p><h2>Usuários cadastrados</h2></div></div>{users.map((user) => <div className="user-row" key={user.id}><span><strong>{user.name}</strong><small>{user.email}</small></span><span>{user.role}</span><span>{user.first_access ? 'Primeiro acesso pendente' : 'Ativo'}</span></div>)}</div><ClassManagement users={users} /></section></>
+}
+
+function ClassManagement({ users }) {
+  const [classes, setClasses] = useState([]); const [classForm, setClassForm] = useState({ name: '', schoolYear: new Date().getFullYear(), shift: 'manha', teacherId: '' }); const [studentId, setStudentId] = useState(''); const [selectedClass, setSelectedClass] = useState(''); const [status, setStatus] = useState('')
+  const teachers = users.filter((user) => user.role === 'professor'); const students = users.filter((user) => user.role === 'aluno')
+  const load = async () => { const data = await apiFetch('/api/secretaria/classes'); setClasses(data.classes) }
+  useEffect(() => { let active = true; apiFetch('/api/secretaria/classes').then((data) => { if (active) setClasses(data.classes) }).catch((error) => { if (active) setStatus(error.message) }); return () => { active = false } }, [])
+  const createClass = async (event) => { event.preventDefault(); try { await apiFetch('/api/secretaria/classes', { method: 'POST', body: JSON.stringify(classForm) }); setStatus('Turma criada com sucesso.'); setClassForm({ ...classForm, name: '' }); load() } catch (error) { setStatus(error.message) } }
+  const enrollStudent = async (event) => { event.preventDefault(); try { await apiFetch(`/api/secretaria/classes/${selectedClass}/students`, { method: 'POST', body: JSON.stringify({ studentId }) }); setStatus('Aluno vinculado à turma.'); setStudentId('') } catch (error) { setStatus(error.message) } }
+  return <div className="class-management"><div className="section-heading"><div><p className="eyebrow">Organização acadêmica</p><h2>Turmas e vínculos</h2></div><p>Crie turmas, defina o professor responsável e vincule alunos.</p></div><form className="enrollment-form" onSubmit={createClass}><div className="form-grid"><label>Nome da turma<input required value={classForm.name} onChange={(event) => setClassForm({ ...classForm, name: event.target.value })} placeholder="Ex.: 3º ano A" /></label><label>Ano letivo<input required type="number" value={classForm.schoolYear} onChange={(event) => setClassForm({ ...classForm, schoolYear: Number(event.target.value) })} /></label><label>Turno<select value={classForm.shift} onChange={(event) => setClassForm({ ...classForm, shift: event.target.value })}><option value="manha">Manhã</option><option value="tarde">Tarde</option><option value="integral">Integral</option></select></label><label>Professor responsável<select required value={classForm.teacherId} onChange={(event) => setClassForm({ ...classForm, teacherId: event.target.value })}><option value="">Selecione</option>{teachers.map((teacher) => <option key={teacher.id} value={teacher.id}>{teacher.name}</option>)}</select></label></div><button className="button button-dark" type="submit">Criar turma <Icon name="arrow" size={18} /></button></form><form className="enrollment-form enrollment-link-form" onSubmit={enrollStudent}><label>Turma<select required value={selectedClass} onChange={(event) => setSelectedClass(event.target.value)}><option value="">Selecione</option>{classes.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.teacher_name || 'Sem professor'}</option>)}</select></label><label>Aluno<select required value={studentId} onChange={(event) => setStudentId(event.target.value)}><option value="">Selecione</option>{students.map((student) => <option key={student.id} value={student.id}>{student.name}</option>)}</select></label><button className="button button-outline" type="submit">Vincular aluno</button></form>{status && <p className="portal-status">{status}</p>}<div className="class-list">{classes.map((item) => <div className="user-row" key={item.id}><span><strong>{item.name}</strong><small>{item.school_year} · {item.shift}</small></span><span>{item.teacher_name || 'Sem professor'}</span><span>{item.student_count} aluno(s)</span></div>)}</div></div>
 }
 
 async function apiFetch(path, options = {}) {
-  const response = await fetch(`${API_URL}${path}`, { ...options, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('neb_token')}`, ...(options.headers || {}) } })
+  const method = (options.method || 'GET').toUpperCase()
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) headers['X-CSRF-Token'] = await getCsrfToken()
+  const response = await fetch(`${API_URL}${path}`, { ...options, credentials: 'include', headers })
   const data = await response.json()
   if (!response.ok) throw new Error(data.error || 'Não foi possível carregar os dados.')
   return data

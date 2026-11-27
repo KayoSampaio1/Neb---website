@@ -8,10 +8,19 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL CHECK (role IN ('secretaria', 'professor', 'aluno', 'admin')),
   first_access_code TEXT UNIQUE,
   first_access BOOLEAN NOT NULL DEFAULT TRUE,
+  first_access_expires_at TIMESTAMPTZ,
+  first_access_attempts INTEGER NOT NULL DEFAULT 0 CHECK (first_access_attempts >= 0),
+  active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE users ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS first_access_expires_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS first_access_attempts INTEGER NOT NULL DEFAULT 0;
+UPDATE users SET first_access_expires_at = COALESCE(first_access_expires_at, created_at + INTERVAL '24 hours') WHERE first_access = TRUE;
+
 CREATE INDEX IF NOT EXISTS users_first_access_code_idx ON users(first_access_code);
+CREATE INDEX IF NOT EXISTS users_first_access_expiry_idx ON users(first_access, first_access_expires_at);
 
 CREATE TABLE IF NOT EXISTS classes (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

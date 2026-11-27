@@ -1,4 +1,4 @@
-/* global process */
+/* global process, Buffer */
 import 'dotenv/config'
 import express from 'express'
 import cors from 'cors'
@@ -14,30 +14,67 @@ const requireRole = (...roles) => (req, res, next) => roles.includes(req.user.ro
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: 'Muitas tentativas. Aguarde alguns minutos.' } })
 const isValidEmail = (email) => typeof email === 'string' && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
 const isValidName = (name) => typeof name === 'string' && name.trim().length >= 2 && name.trim().length <= 120
-const isValidDate = (date) => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(`${date}T00:00:00Z`))
+const isValidDate = (date) => {
+  if (typeof date !== 'string') return false
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date)
+  if (!match) return false
+  const year = Number(match[1]); const month = Number(match[2]); const day = Number(match[3])
+  if (month < 1 || month > 12 || day < 1) return false
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  return day <= daysInMonth
+}
 const isValidSubject = (subject) => typeof subject === 'string' && subject.trim().length >= 2 && subject.trim().length <= 80
 const isValidGrade = (value) => value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 10)
 const parseBoolean = (value) => value === true || value === false ? value : null
+const isUuid = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+const csrfCookieName = 'neb_csrf'
+const getCookie = (req, name) => req.headers.cookie?.split(';').map((item) => item.trim()).find((item) => item.startsWith(`${name}=`))?.slice(name.length + 1)
+const csrfOptions = { httpOnly: false, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000, path: '/' }
 
 app.use(helmet())
-app.use(cors({ origin: process.env.CORS_ORIGIN || true }))
+const configuredOrigins = (process.env.CORS_ORIGIN || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:5173')).split(',').map((origin) => origin.trim()).filter(Boolean)
+app.use(cors({ origin: (origin, callback) => callback(null, !origin || configuredOrigins.includes(origin)), credentials: true, allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'] }))
 app.use(express.json({ limit: '100kb' }))
+
+app.get('/api/auth/csrf', (_req, res) => {
+  const token = crypto.randomBytes(32).toString('hex')
+  res.cookie(csrfCookieName, token, csrfOptions)
+  return res.json({ token })
+})
+
+app.use((req, res, next) => {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || req.path === '/api/auth/csrf') return next()
+  const cookieToken = getCookie(req, csrfCookieName)
+  const headerToken = req.get('X-CSRF-Token')
+  if (!cookieToken || !headerToken || cookieToken.length !== headerToken.length || !crypto.timingSafeEqual(Buffer.from(cookieToken), Buffer.from(headerToken))) return res.status(403).json({ error: 'Token CSRF ausente ou invalido.' })
+  return next()
+})
 
 app.get('/api/health', (_req, res) => res.json({ ok: true }))
 
 app.post('/api/auth/first-access', authLimiter, async (req, res) => {
   const { accessCode, password } = req.body
   if (typeof accessCode !== 'string' || accessCode.trim().length > 40 || typeof password !== 'string' || password.length < 8 || password.length > 128) return res.status(400).json({ error: 'Informe o codigo e uma senha entre 8 e 128 caracteres.' })
+  const client = await db.pool.connect()
   try {
+    await client.query('BEGIN')
+    const pending = await client.query('SELECT id, name, email, role, first_access_expires_at, first_access_attempts FROM users WHERE first_access_code = $1 AND first_access = TRUE FOR UPDATE', [accessCode.trim()])
+    const user = pending.rows[0]
+    if (!user || !user.first_access_expires_at || new Date(user.first_access_expires_at) <= new Date() || user.first_access_attempts >= 5) {
+      await client.query('COMMIT')
+      return res.status(401).json({ error: 'Codigo de primeiro acesso invalido, expirado ou bloqueado.' })
+    }
     const hash = await bcrypt.hash(password, 12)
-    const result = await db.query('UPDATE users SET password_hash = $1, first_access = FALSE, first_access_code = NULL WHERE first_access_code = $2 AND first_access = TRUE RETURNING id, name, email, role, first_access', [hash, accessCode.trim()])
-    const user = result.rows[0]
-    if (!user) return res.status(404).json({ error: 'Codigo de primeiro acesso invalido ou ja utilizado.' })
-    return res.json({ user, token: createToken(user) })
+    const result = await client.query('UPDATE users SET password_hash = $1, first_access = FALSE, first_access_code = NULL, first_access_expires_at = NULL, first_access_attempts = first_access_attempts + 1 WHERE id = $2 RETURNING id, name, email, role, first_access', [hash, user.id])
+    await client.query('COMMIT')
+    const token = createToken(user)
+    res.cookie('neb_session', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000, path: '/' })
+    return res.json({ user: result.rows[0] })
   } catch (error) {
+    await client.query('ROLLBACK')
     console.error('first-access error:', error)
     return res.status(500).json({ error: 'Nao foi possivel concluir o primeiro acesso.' })
-  }
+  } finally { client.release() }
 })
 
 app.post('/api/auth/login', authLimiter, async (req, res) => {
@@ -47,7 +84,9 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     const result = await db.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [email.trim()])
     const user = result.rows[0]
     if (!user || !user.password_hash || !(await bcrypt.compare(password, user.password_hash))) return res.status(401).json({ error: 'E-mail ou senha invalidos.' })
-    return res.json({ user: { id: user.id, name: user.name, email: user.email, role: user.role, first_access: user.first_access }, token: createToken(user) })
+    const safeUser = { id: user.id, name: user.name, email: user.email, role: user.role, first_access: user.first_access }
+    res.cookie('neb_session', createToken(user), { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000, path: '/' })
+    return res.json({ user: safeUser })
   } catch (error) {
     console.error('login error:', error)
     return res.status(500).json({ error: 'Nao foi possivel realizar o login.' })
@@ -59,12 +98,17 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
   return res.json({ user: result.rows[0] || null })
 })
 
+app.post('/api/auth/logout', (_req, res) => {
+  res.clearCookie('neb_session', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/' })
+  return res.json({ ok: true })
+})
+
 app.post('/api/secretaria/users', requireAuth, requireSecretary, async (req, res) => {
   const { name, email, role } = req.body
   if (!isValidName(name) || !isValidEmail(email) || !['aluno', 'professor'].includes(role)) return res.status(400).json({ error: 'Nome, e-mail e perfil validos sao obrigatorios.' })
   const accessCode = crypto.randomBytes(4).toString('hex').toUpperCase()
   try {
-    const result = await db.query('INSERT INTO users (name, email, role, first_access_code) VALUES ($1, LOWER($2), $3, $4) RETURNING id, name, email, role, first_access_code, first_access', [name.trim(), email.trim(), role, accessCode])
+    const result = await db.query("INSERT INTO users (name, email, role, first_access_code, first_access_expires_at) VALUES ($1, LOWER($2), $3, $4, NOW() + INTERVAL '24 hours') RETURNING id, name, email, role, first_access_code, first_access, first_access_expires_at", [name.trim(), email.trim(), role, accessCode])
     return res.status(201).json({ user: result.rows[0] })
   } catch (error) {
     console.error('secretaria user create error:', error)
@@ -75,6 +119,54 @@ app.post('/api/secretaria/users', requireAuth, requireSecretary, async (req, res
 app.get('/api/secretaria/users', requireAuth, requireSecretary, async (_req, res) => {
   const result = await db.query('SELECT id, name, email, role, first_access, created_at FROM users ORDER BY created_at DESC')
   return res.json({ users: result.rows })
+})
+
+app.post('/api/secretaria/users/:userId/reset-first-access', requireAuth, requireSecretary, async (req, res) => {
+  if (!isUuid(req.params.userId)) return res.status(400).json({ error: 'Usuario invalido.' })
+  const accessCode = crypto.randomBytes(4).toString('hex').toUpperCase()
+  const result = await db.query("UPDATE users SET password_hash = NULL, first_access = TRUE, first_access_code = $1, first_access_expires_at = NOW() + INTERVAL '24 hours', first_access_attempts = 0 WHERE id = $2 AND role IN ('aluno', 'professor') RETURNING id, name, email, role, first_access_code, first_access_expires_at", [accessCode, req.params.userId])
+  if (!result.rows[0]) return res.status(404).json({ error: 'Usuario nao encontrado.' })
+  return res.json({ user: result.rows[0] })
+})
+
+app.get('/api/secretaria/classes', requireAuth, requireSecretary, async (_req, res) => {
+  const result = await db.query(`SELECT c.id, c.name, c.school_year, c.shift, c.teacher_id, u.name AS teacher_name, COUNT(cs.student_id)::int AS student_count
+    FROM classes c LEFT JOIN users u ON u.id = c.teacher_id LEFT JOIN class_students cs ON cs.class_id = c.id
+    GROUP BY c.id, u.name ORDER BY c.school_year DESC, c.name`)
+  return res.json({ classes: result.rows })
+})
+
+app.post('/api/secretaria/classes', requireAuth, requireSecretary, async (req, res) => {
+  const { name, schoolYear, shift, teacherId } = req.body
+  if (!isValidName(name) || !Number.isInteger(schoolYear) || schoolYear < 2020 || schoolYear > 2100 || !['manha', 'tarde', 'integral'].includes(shift) || typeof teacherId !== 'string') return res.status(400).json({ error: 'Nome, ano, turno e professor validos sao obrigatorios.' })
+  try {
+    const teacher = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'professor'", [teacherId])
+    if (!teacher.rows[0]) return res.status(400).json({ error: 'Professor nao encontrado.' })
+    const result = await db.query('INSERT INTO classes (name, school_year, shift, teacher_id) VALUES ($1, $2, $3, $4) RETURNING *', [name.trim(), schoolYear, shift, teacherId])
+    return res.status(201).json({ class: result.rows[0] })
+  } catch (error) { console.error('class create error:', error); return res.status(500).json({ error: 'Nao foi possivel criar a turma.' }) }
+})
+
+app.patch('/api/secretaria/classes/:classId/teacher', requireAuth, requireSecretary, async (req, res) => {
+  const { teacherId } = req.body
+  if (typeof teacherId !== 'string') return res.status(400).json({ error: 'Professor invalido.' })
+  const teacher = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'professor'", [teacherId])
+  if (!teacher.rows[0]) return res.status(400).json({ error: 'Professor nao encontrado.' })
+  const result = await db.query('UPDATE classes SET teacher_id = $1 WHERE id = $2 RETURNING *', [teacherId, req.params.classId])
+  if (!result.rows[0]) return res.status(404).json({ error: 'Turma nao encontrada.' })
+  return res.json({ class: result.rows[0] })
+})
+
+app.post('/api/secretaria/classes/:classId/students', requireAuth, requireSecretary, async (req, res) => {
+  const { studentId } = req.body
+  if (typeof studentId !== 'string') return res.status(400).json({ error: 'Aluno invalido.' })
+  try {
+    const student = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'aluno'", [studentId])
+    if (!student.rows[0]) return res.status(400).json({ error: 'Aluno nao encontrado.' })
+    const result = await db.query('INSERT INTO class_students (class_id, student_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING *', [req.params.classId, studentId])
+    if (!result.rows[0]) return res.status(409).json({ error: 'Aluno ja esta vinculado a esta turma.' })
+    return res.status(201).json({ enrollment: result.rows[0] })
+  } catch (error) { console.error('class enrollment error:', error); return res.status(500).json({ error: 'Nao foi possivel vincular o aluno.' }) }
 })
 
 app.get('/api/teacher/classes', requireAuth, requireRole('professor', 'admin'), async (req, res) => {
@@ -130,14 +222,23 @@ app.post('/api/teacher/classes/:classId/grades', requireAuth, requireRole('profe
   if (!ownership.rows[0]) return res.status(404).json({ error: 'Turma nao encontrada.' })
   const enrollment = await db.query('SELECT 1 FROM class_students WHERE class_id = $1 AND student_id = $2', [req.params.classId, studentId])
   if (!enrollment.rows[0]) return res.status(403).json({ error: 'O aluno nao pertence a esta turma.' })
-  const previous = await db.query('SELECT id, value, status FROM grades WHERE class_id = $1 AND student_id = $2 AND unit = $3 AND subject = $4', [req.params.classId, studentId, unit, subject.trim()])
-  const result = await db.query(`INSERT INTO grades (class_id, student_id, unit, subject, value, status, updated_by)
-    VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (class_id, student_id, unit, subject)
-    DO UPDATE SET value = EXCLUDED.value, status = EXCLUDED.status, updated_by = EXCLUDED.updated_by, updated_at = NOW()
-    RETURNING *`, [req.params.classId, studentId, unit, subject.trim(), value, status, req.user.sub])
-  const old = previous.rows[0]
-  if (old) await db.query('INSERT INTO grade_history (grade_id, old_value, new_value, old_status, new_status, edited_by) VALUES ($1, $2, $3, $4, $5, $6)', [result.rows[0].id, old.value, value, old.status, status, req.user.sub])
-  return res.json({ grade: result.rows[0] })
+  const client = await db.pool.connect()
+  try {
+    await client.query('BEGIN')
+    const previous = await client.query('SELECT id, value, status FROM grades WHERE class_id = $1 AND student_id = $2 AND unit = $3 AND subject = $4 FOR UPDATE', [req.params.classId, studentId, unit, subject.trim()])
+    const result = await client.query(`INSERT INTO grades (class_id, student_id, unit, subject, value, status, updated_by)
+      VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (class_id, student_id, unit, subject)
+      DO UPDATE SET value = EXCLUDED.value, status = EXCLUDED.status, updated_by = EXCLUDED.updated_by, updated_at = NOW()
+      RETURNING *`, [req.params.classId, studentId, unit, subject.trim(), value, status, req.user.sub])
+    const old = previous.rows[0]
+    if (old) await client.query('INSERT INTO grade_history (grade_id, old_value, new_value, old_status, new_status, edited_by) VALUES ($1, $2, $3, $4, $5, $6)', [result.rows[0].id, old.value, value, old.status, status, req.user.sub])
+    await client.query('COMMIT')
+    return res.json({ grade: result.rows[0] })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    console.error('grade update error:', error)
+    return res.status(500).json({ error: 'Nao foi possivel salvar a nota.' })
+  } finally { client.release() }
 })
 
 app.get('/api/teacher/grades/:gradeId/history', requireAuth, requireRole('professor', 'admin'), async (req, res) => {

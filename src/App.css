@@ -107,3 +107,9 @@
 @media (max-width: 700px) { .portal-toolbar { align-items: stretch; flex-direction: column; }.portal-toolbar label { min-width: 0; }.student-summary { grid-template-columns: 1fr 1fr; }.student-summary > div:last-child { grid-column: 1 / -1; }.dashboard-grid { grid-template-columns: 1fr; } }
 @media (max-width: 480px) { .grade-actions { align-items: stretch; flex-direction: column; }.student-table label { gap: 12px; }.student-table select { max-width: 120px; } }
 
+
+.class-management { margin-top: 90px; }
+.class-management .enrollment-form { margin-bottom: 18px; }
+.enrollment-link-form { display: grid; grid-template-columns: 1fr 1fr auto; gap: 20px; align-items: end; }
+.class-list { margin-top: 34px; border-top: 1px solid var(--line); }
+
