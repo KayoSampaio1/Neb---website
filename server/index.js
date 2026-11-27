@@ -28,8 +28,13 @@ const isValidGrade = (value) => value === null || (typeof value === 'number' && 
 const parseBoolean = (value) => value === true || value === false ? value : null
 const isUuid = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
 const csrfCookieName = 'neb_csrf'
+const firstAccessMaxAttempts = 5
+const firstAccessCodeBytes = 8
 const getCookie = (req, name) => req.headers.cookie?.split(';').map((item) => item.trim()).find((item) => item.startsWith(`${name}=`))?.slice(name.length + 1)
-const csrfOptions = { httpOnly: false, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000, path: '/' }
+const cookieSameSite = ['strict', 'lax', 'none'].includes(process.env.COOKIE_SAME_SITE) ? process.env.COOKIE_SAME_SITE : 'lax'
+const cookieSecure = process.env.NODE_ENV === 'production' || cookieSameSite === 'none'
+const csrfOptions = { httpOnly: false, sameSite: cookieSameSite, secure: cookieSecure, maxAge: 8 * 60 * 60 * 1000, path: '/' }
+const sessionOptions = { httpOnly: true, sameSite: cookieSameSite, secure: cookieSecure, maxAge: 8 * 60 * 60 * 1000, path: '/' }
 
 app.use(helmet())
 const configuredOrigins = (process.env.CORS_ORIGIN || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:5173')).split(',').map((origin) => origin.trim()).filter(Boolean)
@@ -54,21 +59,30 @@ app.get('/api/health', (_req, res) => res.json({ ok: true }))
 
 app.post('/api/auth/first-access', authLimiter, async (req, res) => {
   const { accessCode, password } = req.body
-  if (typeof accessCode !== 'string' || accessCode.trim().length > 40 || typeof password !== 'string' || password.length < 8 || password.length > 128) return res.status(400).json({ error: 'Informe o codigo e uma senha entre 8 e 128 caracteres.' })
+  if (typeof accessCode !== 'string' || accessCode.trim().length < 16 || accessCode.trim().length > 64) return res.status(400).json({ error: 'Informe um codigo de primeiro acesso valido.' })
   const client = await db.pool.connect()
   try {
     await client.query('BEGIN')
-    const pending = await client.query('SELECT id, name, email, role, first_access_expires_at, first_access_attempts FROM users WHERE first_access_code = $1 AND first_access = TRUE FOR UPDATE', [accessCode.trim()])
+    const pending = await client.query('SELECT id, name, email, role, active, first_access_expires_at, first_access_attempts FROM users WHERE first_access_code = $1 AND first_access = TRUE FOR UPDATE', [accessCode.trim()])
     const user = pending.rows[0]
-    if (!user || !user.first_access_expires_at || new Date(user.first_access_expires_at) <= new Date() || user.first_access_attempts >= 5) {
+    if (!user || !user.active || !user.first_access_expires_at || new Date(user.first_access_expires_at) <= new Date() || user.first_access_attempts >= firstAccessMaxAttempts) {
+      await client.query('COMMIT')
+      return res.status(401).json({ error: 'Codigo de primeiro acesso invalido, expirado ou bloqueado.' })
+    }
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      await client.query('UPDATE users SET first_access_attempts = first_access_attempts + 1 WHERE id = $1 AND first_access_attempts < $2', [user.id, firstAccessMaxAttempts])
       await client.query('COMMIT')
       return res.status(401).json({ error: 'Codigo de primeiro acesso invalido, expirado ou bloqueado.' })
     }
     const hash = await bcrypt.hash(password, 12)
-    const result = await client.query('UPDATE users SET password_hash = $1, first_access = FALSE, first_access_code = NULL, first_access_expires_at = NULL, first_access_attempts = first_access_attempts + 1 WHERE id = $2 RETURNING id, name, email, role, first_access', [hash, user.id])
+    const result = await client.query('UPDATE users SET password_hash = $1, first_access = FALSE, first_access_code = NULL, first_access_expires_at = NULL, first_access_attempts = 0 WHERE id = $2 AND active = TRUE AND first_access = TRUE RETURNING id, name, email, role, first_access', [hash, user.id])
+    if (!result.rows[0]) {
+      await client.query('ROLLBACK')
+      return res.status(401).json({ error: 'Nao foi possivel concluir o primeiro acesso.' })
+    }
     await client.query('COMMIT')
-    const token = createToken(user)
-    res.cookie('neb_session', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000, path: '/' })
+    const token = createToken(result.rows[0])
+    res.cookie('neb_session', token, sessionOptions)
     return res.json({ user: result.rows[0] })
   } catch (error) {
     await client.query('ROLLBACK')
@@ -81,11 +95,11 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   const { email, password } = req.body
   if (!isValidEmail(email) || typeof password !== 'string' || password.length > 128) return res.status(400).json({ error: 'Informe um e-mail e uma senha validos.' })
   try {
-    const result = await db.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [email.trim()])
+    const result = await db.query('SELECT id, name, email, role, password_hash, first_access, active FROM users WHERE LOWER(email) = LOWER($1) AND active = TRUE AND first_access = FALSE', [email.trim()])
     const user = result.rows[0]
     if (!user || !user.password_hash || !(await bcrypt.compare(password, user.password_hash))) return res.status(401).json({ error: 'E-mail ou senha invalidos.' })
     const safeUser = { id: user.id, name: user.name, email: user.email, role: user.role, first_access: user.first_access }
-    res.cookie('neb_session', createToken(user), { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 8 * 60 * 60 * 1000, path: '/' })
+    res.cookie('neb_session', createToken(user), sessionOptions)
     return res.json({ user: safeUser })
   } catch (error) {
     console.error('login error:', error)
@@ -99,14 +113,14 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
 })
 
 app.post('/api/auth/logout', (_req, res) => {
-  res.clearCookie('neb_session', { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', path: '/' })
+  res.clearCookie('neb_session', sessionOptions)
   return res.json({ ok: true })
 })
 
 app.post('/api/secretaria/users', requireAuth, requireSecretary, async (req, res) => {
   const { name, email, role } = req.body
   if (!isValidName(name) || !isValidEmail(email) || !['aluno', 'professor'].includes(role)) return res.status(400).json({ error: 'Nome, e-mail e perfil validos sao obrigatorios.' })
-  const accessCode = crypto.randomBytes(4).toString('hex').toUpperCase()
+  const accessCode = crypto.randomBytes(firstAccessCodeBytes).toString('hex').toUpperCase()
   try {
     const result = await db.query("INSERT INTO users (name, email, role, first_access_code, first_access_expires_at) VALUES ($1, LOWER($2), $3, $4, NOW() + INTERVAL '24 hours') RETURNING id, name, email, role, first_access_code, first_access, first_access_expires_at", [name.trim(), email.trim(), role, accessCode])
     return res.status(201).json({ user: result.rows[0] })
@@ -123,7 +137,7 @@ app.get('/api/secretaria/users', requireAuth, requireSecretary, async (_req, res
 
 app.post('/api/secretaria/users/:userId/reset-first-access', requireAuth, requireSecretary, async (req, res) => {
   if (!isUuid(req.params.userId)) return res.status(400).json({ error: 'Usuario invalido.' })
-  const accessCode = crypto.randomBytes(4).toString('hex').toUpperCase()
+  const accessCode = crypto.randomBytes(firstAccessCodeBytes).toString('hex').toUpperCase()
   const result = await db.query("UPDATE users SET password_hash = NULL, first_access = TRUE, first_access_code = $1, first_access_expires_at = NOW() + INTERVAL '24 hours', first_access_attempts = 0 WHERE id = $2 AND role IN ('aluno', 'professor') RETURNING id, name, email, role, first_access_code, first_access_expires_at", [accessCode, req.params.userId])
   if (!result.rows[0]) return res.status(404).json({ error: 'Usuario nao encontrado.' })
   return res.json({ user: result.rows[0] })
@@ -140,7 +154,7 @@ app.post('/api/secretaria/classes', requireAuth, requireSecretary, async (req, r
   const { name, schoolYear, shift, teacherId } = req.body
   if (!isValidName(name) || !Number.isInteger(schoolYear) || schoolYear < 2020 || schoolYear > 2100 || !['manha', 'tarde', 'integral'].includes(shift) || typeof teacherId !== 'string') return res.status(400).json({ error: 'Nome, ano, turno e professor validos sao obrigatorios.' })
   try {
-    const teacher = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'professor'", [teacherId])
+    const teacher = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'professor' AND active = TRUE", [teacherId])
     if (!teacher.rows[0]) return res.status(400).json({ error: 'Professor nao encontrado.' })
     const result = await db.query('INSERT INTO classes (name, school_year, shift, teacher_id) VALUES ($1, $2, $3, $4) RETURNING *', [name.trim(), schoolYear, shift, teacherId])
     return res.status(201).json({ class: result.rows[0] })
@@ -150,7 +164,7 @@ app.post('/api/secretaria/classes', requireAuth, requireSecretary, async (req, r
 app.patch('/api/secretaria/classes/:classId/teacher', requireAuth, requireSecretary, async (req, res) => {
   const { teacherId } = req.body
   if (typeof teacherId !== 'string') return res.status(400).json({ error: 'Professor invalido.' })
-  const teacher = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'professor'", [teacherId])
+  const teacher = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'professor' AND active = TRUE", [teacherId])
   if (!teacher.rows[0]) return res.status(400).json({ error: 'Professor nao encontrado.' })
   const result = await db.query('UPDATE classes SET teacher_id = $1 WHERE id = $2 RETURNING *', [teacherId, req.params.classId])
   if (!result.rows[0]) return res.status(404).json({ error: 'Turma nao encontrada.' })
@@ -161,7 +175,7 @@ app.post('/api/secretaria/classes/:classId/students', requireAuth, requireSecret
   const { studentId } = req.body
   if (typeof studentId !== 'string') return res.status(400).json({ error: 'Aluno invalido.' })
   try {
-    const student = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'aluno'", [studentId])
+    const student = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'aluno' AND active = TRUE", [studentId])
     if (!student.rows[0]) return res.status(400).json({ error: 'Aluno nao encontrado.' })
     const result = await db.query('INSERT INTO class_students (class_id, student_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING *', [req.params.classId, studentId])
     if (!result.rows[0]) return res.status(409).json({ error: 'Aluno ja esta vinculado a esta turma.' })
@@ -225,13 +239,10 @@ app.post('/api/teacher/classes/:classId/grades', requireAuth, requireRole('profe
   const client = await db.pool.connect()
   try {
     await client.query('BEGIN')
-    const previous = await client.query('SELECT id, value, status FROM grades WHERE class_id = $1 AND student_id = $2 AND unit = $3 AND subject = $4 FOR UPDATE', [req.params.classId, studentId, unit, subject.trim()])
     const result = await client.query(`INSERT INTO grades (class_id, student_id, unit, subject, value, status, updated_by)
       VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (class_id, student_id, unit, subject)
       DO UPDATE SET value = EXCLUDED.value, status = EXCLUDED.status, updated_by = EXCLUDED.updated_by, updated_at = NOW()
       RETURNING *`, [req.params.classId, studentId, unit, subject.trim(), value, status, req.user.sub])
-    const old = previous.rows[0]
-    if (old) await client.query('INSERT INTO grade_history (grade_id, old_value, new_value, old_status, new_status, edited_by) VALUES ($1, $2, $3, $4, $5, $6)', [result.rows[0].id, old.value, value, old.status, status, req.user.sub])
     await client.query('COMMIT')
     return res.json({ grade: result.rows[0] })
   } catch (error) {
