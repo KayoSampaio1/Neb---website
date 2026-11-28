@@ -11,7 +11,7 @@ import { createToken, requireAuth, requireSecretary } from './auth.js'
 
 const app = express()
 const requireRole = (...roles) => (req, res, next) => roles.includes(req.user.role) ? next() : res.status(403).json({ error: 'Voce nao tem permissao para este recurso.' })
-const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: 'Muitas tentativas. Aguarde alguns minutos.' } })
+const authLimiter = rateLimit({ windowMs: 30 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false, message: { error: 'Muitas tentativas. Aguarde 30 segundos.' } })
 const isValidEmail = (email) => typeof email === 'string' && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
 const isValidName = (name) => typeof name === 'string' && name.trim().length >= 2 && name.trim().length <= 120
 const isValidDate = (date) => {
